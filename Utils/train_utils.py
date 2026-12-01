@@ -7,6 +7,7 @@ import numpy as np
 from tqdm import tqdm
 import gc
 from model.model_cfg import CFG
+import model.cbeta as _cbeta
 import constants as C
 
 # amino acid one hot map
@@ -33,7 +34,7 @@ AA_MAP = {
     'Y': 19
 }
 
-def save_checkpoint(epoch, model, optimizer,loss,val_loss,path):
+def save_checkpoint(epoch, model, optimizer, loss, val_loss, path, rank=0):
     """
     Save the model check point
     inputs:
@@ -43,14 +44,22 @@ def save_checkpoint(epoch, model, optimizer,loss,val_loss,path):
         loss(tensor) : loss function value
         val_loss(tensor) : validation loss function value
         path (str) : path to save the model
+        rank (int): process rank; only rank 0 writes
     """
+    if rank != 0:
+        return
     os.makedirs(str(Path(path).parent), exist_ok=True)
+    target = model.module if hasattr(model, "module") else model
+    target = getattr(target, "_orig_mod", target)  # unwrap torch.compile
+    state = model.module.state_dict() if hasattr(model, "module") else model.state_dict()
     torch.save({
             'epoch': epoch,
-            'model_state_dict': model.state_dict(),
+            'model_state_dict': state,
             'optimizer_state_dict': optimizer.state_dict(),
             'loss': loss,
             'valid_loss': val_loss,
+            'cb_mode': CFG.cb_mode,
+            'graph_mode': getattr(target, 'graph_mode', CFG.graph_mode),
             }, path)
    
 def load_checkpoint(path,model,optimizer=None,device=CFG.device):
@@ -63,10 +72,21 @@ def load_checkpoint(path,model,optimizer=None,device=CFG.device):
         device (str) : device to load the model
     """ 
     
-    model_dict = torch.load(path,map_location=device)
+    model_dict = torch.load(path,map_location=device,weights_only=False)
     print(f"Loaded model from {path}")
-    # print(f"Epoch: {dict['epoch']},loss: {dict['loss']},valid_loss: {dict['valid_loss']}")
-    model.load_state_dict(model_dict['model_state_dict'])
+    # checkpoints saved before cb_mode existed were all trained on the legacy C-beta
+    ckpt_cb_mode = model_dict.get('cb_mode', 'legacy')
+    if ckpt_cb_mode != CFG.cb_mode:
+        print(f"WARNING: checkpoint was trained with cb_mode='{ckpt_cb_mode}' but CFG.cb_mode='{CFG.cb_mode}'. "
+              f"The C-beta inputs will differ from training; set CFG.cb_mode='{ckpt_cb_mode}' to match.")
+    target = model.module if hasattr(model, "module") else model
+    # checkpoints saved before graph_mode existed (e.g. data/Trained_models/25_final_model.pt) use the legacy graph
+    ckpt_graph_mode = model_dict.get('graph_mode', 'legacy')
+    model_graph_mode = getattr(getattr(target, "_orig_mod", target), 'graph_mode', None)
+    if model_graph_mode is not None and ckpt_graph_mode != model_graph_mode:
+        print(f"WARNING: checkpoint was trained with graph_mode='{ckpt_graph_mode}' but the model uses graph_mode='{model_graph_mode}'. "
+              f"Build the model with CFG.graph_mode='{ckpt_graph_mode}' (or PEM(..., graph_mode='{ckpt_graph_mode}')) to match.")
+    target.load_state_dict(model_dict['model_state_dict'])
     if optimizer is not None:
         optimizer.load_state_dict(model_dict['optimizer_state_dict'])
     return model,optimizer,model_dict['epoch'],model_dict['loss'],model_dict['valid_loss']
@@ -191,7 +211,16 @@ def diff_data(model, optimizer, dataloader, device,epoch,N,valid_loader):
         torch.save(all_Xn,"./all_Xn_padded.pt")
 
 def get_graph(x, one_hot, emb, mask, gaussian_coef=CFG.gaussian_coef):
-    """Get graph representation of protein"""
+    """Get graph representation of protein 
+    Args:
+        x (torch.Tensor): Input tensor representing the coordinates of atoms in the protein structure. Shape: [N, 4,3].
+        one_hot (torch.Tensor): One-hot encoded tensor representing additional categorical features for each atom. Shape: [N, 20].
+        emb (torch.Tensor): Tensor representing learned embedding features for each atom. Shape: [N, E].
+        mask (torch.Tensor): Binary mask tensor indicating which atoms should be considered in the graph. 0 indicates masked out, 1 indicates active. Shape: [N].
+        gaussian_coef (float, optional): Coefficient used in the Gaussian kernel to compute distances between atoms. Default value is taken from configuration (CFG.gaussian_coef).
+    Returns:
+        torch.Tensor: Concatenated tensor containing distance matrix features, bonded features, embedding features, and one-hot encoded features. Shape: [N, 16 + 32 + emb_size].
+    """
     D = get_dist_matrix(x) # N,N,16
     D = torch.relu(torch.exp(gaussian_coef*D**2))
     # remove masks values
@@ -200,7 +229,7 @@ def get_graph(x, one_hot, emb, mask, gaussian_coef=CFG.gaussian_coef):
     D[:,mask_index[0],:] = 0
     # get bonded features
     Fb = get_bonded_features(D) # N,32
-    # sum over the atoms,
+    # sum over the atoms
     D = D.sum(dim=1) #N,16
     D = F.normalize(D,p=2,dim=0)
     emb = F.normalize(emb,p=2,dim=0)
@@ -281,6 +310,8 @@ def wandb_config(wandb, model, optimizer, scheduler, dataloader,
         wandb.config.model_path = model_path
         wandb.config.reg_alpha = reg_alpha
         wandb.config.gaussian_coef = gaussian_coef
+        wandb.config.cb_mode = CFG.cb_mode
+        wandb.config.graph_mode = CFG.graph_mode
         wandb.config.lr = lr
         wandb.config.num_layers = num_layers
         wandb.config.dropout_rate = dropout_rate
@@ -306,32 +337,17 @@ def get_one_hot(seq):
         seq_one_hot[i][AA_MAP[a]] = 1
   return seq_one_hot
 
-def add_cb(crd_coords):
+def add_cb(crd_coords, mode=None):
         """
         Add the Cbeta atom to the coordinates
         Args:
-            crd_coords (tensor): tensor of shape [n_residues,3,3]
+            crd_coords (tensor): tensor of shape [n_residues,3,3], in Angstrom
+            mode (str, optional): "legacy" or "ideal" (see model/cbeta.py). Defaults to CFG.cb_mode.
 
         Returns:
             crd_coords: tensor shape [n_residues,4,3]
         """
-        # Get the coordinates of the backbone atoms
-        N, CA, C = crd_coords[:, 0], crd_coords[:, 1], crd_coords[:, 2]
-        # CB = CA + c1*(N-CA) + c2*(C-CA) + c3* (N-CA)x(C-CA)
-        CAmN = N - CA
-        # CAmN = CAmN / torch.sqrt(CAmN ** 2).sum(dim=2, keepdim=True)
-        CAmC = C - CA
-        # CAmC = CAmC / torch.sqrt(CAmC ** 2).sum(dim=2, keepdim=True)
-        ANxAC = torch.cross(CAmN, CAmC, dim=1)
-
-        A = torch.cat((CAmN.reshape(-1, 1), CAmC.reshape(-1, 1), ANxAC.reshape(-1, 1)), dim=1)
-        c = torch.tensor([0.5507, 0.5354, -0.5691]) / 100  # torch.tensor([1.1930, 1.2106, -2.7906]) #
-        b = (A @ c).reshape(-1,3)
-        CB = CA - b
-      
-        # Add Cbeta coordinates to existing coordinates array
-        crd_coords = torch.cat((crd_coords, CB.unsqueeze(1)), dim=1)
-        return crd_coords
+        return _cbeta.add_cb(crd_coords, mode)
     
 def Add_random_step(X, h = CFG.h):
     """Add random step to the coordinates
@@ -385,7 +401,7 @@ def get_noised_proteins(data,device, config = CFG):
     # create decoy sequence
     seq_decoy,mask_decoy, proT5_emb_decoy = mix_A_acid(seq_one_hot = seq_one_hot, emb=proT5_emb, mask = mask,val_type='train',device=device)
     
-    if seq_decoy.shape[1] >config.seq_len : # if the sequence is too long, skip it(GPU limitation)
+    if Xjf.shape[1] > config.seq_len:  # if the protein is too long, skip it (GPU memory limitation)
         return None,None,None,None,None,None,None
     #emb = torch.cat((esm_embed,seq),dim=2)
     emb = seq_one_hot.to(device)
@@ -421,18 +437,18 @@ def get_noised_proteins(data,device, config = CFG):
 def get_item_data(item_path):
     """Get item data from the item path"""
     # load data
-    id = torch.load(item_path + '/id.pt')
-    crd_backbone = torch.tensor(torch.load(item_path + '/crd_backbone.pt'),dtype=torch.get_default_dtype()) #backbone coordinates N,Calpha,C
-    mask = torch.load(item_path + '/mask.pt')
+    id = torch.load(item_path + '/id.pt', weights_only=False)
+    crd_backbone = torch.tensor(torch.load(item_path + '/crd_backbone.pt', weights_only=False),dtype=torch.get_default_dtype()) #backbone coordinates N,Calpha,C
+    mask = torch.load(item_path + '/mask.pt', weights_only=False)
     # change to 1,0 mask
     mask = torch.tensor(np.where(np.array(list(mask))=='+',1,0))
     # one hot encoding of the sequence
-    seq_one_hot = torch.load(item_path + '/seq_one_hot.pt')
-    seq = torch.load(item_path + '/seq.pt')
-    proT5_emb = torch.load(item_path + '/proT5_emb.pt')
-    # Add Cbeta atom to the coordinates
+    seq_one_hot = torch.load(item_path + '/seq_one_hot.pt', weights_only=False)
+    seq = torch.load(item_path + '/seq.pt', weights_only=False)
+    proT5_emb = torch.load(item_path + '/proT5_emb.pt', weights_only=False)
+    # Add Cbeta atom to the coordinates (mode from CFG.cb_mode, see model/cbeta.py)
     crd_backbone = add_cb(crd_backbone)
-    # Convert to angstrom
-    crd_backbone = crd_backbone * C.NANO_TO_ANGSTROM 
+    # Scale the coordinates (constants.NANO_TO_ANGSTROM), as in model/data_loader.py
+    crd_backbone = crd_backbone * C.NANO_TO_ANGSTROM
     data = id, crd_backbone.unsqueeze(0), mask.unsqueeze(0), seq_one_hot.unsqueeze(0), seq, proT5_emb.unsqueeze(0)
     return data
