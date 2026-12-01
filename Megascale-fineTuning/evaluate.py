@@ -1,10 +1,12 @@
-# fine tuning the existing model with mega-scale data
-# Path: Megascale-fineTuning/train.py
+# evaluate a (fine-tuned) model on the mega-scale data
+# Path: Megascale-fineTuning/evaluate.py
+# Run from the repository root: python Megascale-fineTuning/evaluate.py [options]
 
 import os
 import sys
 sys.path.append('./')
 import glob
+import argparse
 import numpy as np
 import pandas as pd
 import torch
@@ -21,7 +23,14 @@ import wandb
 from tqdm import tqdm
 from sklearn.model_selection import KFold
 
-import pandas as pd
+
+parser = argparse.ArgumentParser(description='Evaluate a model on the mega-scale data')
+parser.add_argument('--trained_model_path', type=str, default='./data/Trained_models/25_final_model.pt',
+                    help='checkpoint to evaluate (a save_checkpoint dict or a plain state_dict)')
+parser.add_argument('--light_attention', action='store_true',
+                    help='build the model with the light-attention block (needed for checkpoints trained with it)')
+parser.add_argument('--debug', action='store_true', help='evaluate only 5 proteins')
+args, _ = parser.parse_known_args()
 
 # Constants
 COORDS = 'coords_tensor.pt'
@@ -32,16 +41,17 @@ PROTT5_EMBEDDINGS = 'prott5_embeddings'
 VAL_RATIO = 0.2
 RANDOM_SEED = 42
 NANO_TO_ANGSTROM = 0.1
-DEBUG = False
+DEBUG = args.debug
 EPOCHS = 10 if not DEBUG else 1
 FREEZE_LAYERS = True
 CRITERION = "L1"
 MODEL_PATH = './Megascale-fineTuning/models'
 MINI_BATCH_SIZE = 32
-DEVICE = 'cuda'# if torch.cuda.is_available() else 'cpu'
-TRAINED_MODEL_PATH = "./res/trianed_models-2cycle_drop/25_final_model.pt"
-BASE_MODEL_NAME = TRAINED_MODEL_PATH.split('/')[-2]
+DEVICE = CFG.device
+TRAINED_MODEL_PATH = args.trained_model_path
+BASE_MODEL_NAME = os.path.splitext(os.path.basename(TRAINED_MODEL_PATH))[0]
 MODEL_NAME  = BASE_MODEL_NAME
+LIGHT_ATTENTION = args.light_attention
 PRETRAINED = True
 TM_PATH = "./data/ThermoMPNN/mega_test.csv"
 LR = 1e-4
@@ -64,12 +74,15 @@ config = {
     'model_path': MODEL_PATH,
     'model_name': MODEL_NAME,
     'mini_batch_size': MINI_BATCH_SIZE,
-    'device': DEVICE,
+    'device': str(DEVICE),
     'trained_model_path': TRAINED_MODEL_PATH,
     'pretrained': PRETRAINED,
     'lr': LR,
     'dropout': DROP_OUT,
-    'reg_lambda': REG_LAMBDA
+    'reg_lambda': REG_LAMBDA,
+    'light_attention': LIGHT_ATTENTION,
+    'cb_mode': CFG.cb_mode,
+    'graph_mode': CFG.graph_mode,
 }
 
 if not os.path.exists(os.path.join(MODEL_PATH, MODEL_NAME)):
@@ -151,7 +164,7 @@ class AllProteinValidationDataset(Dataset):
                                      key=lambda x: int(os.path.splitext(x)[0].split('_')[-1]))
         for filename in all_embedding_files:
             if filename.endswith('.pt'):
-                embedding_tensor = torch.load(filename,weights_only=True)
+                embedding_tensor = torch.load(filename,weights_only=True).to('cpu') # load the tensor to cpu memory
                 embeddings.append(embedding_tensor)
         return torch.vstack(embeddings)
 
@@ -264,12 +277,15 @@ class Evaluate():
 
 def evaluat_model():
     # Load the model
-    model = PEM(layers=CFG.num_layers, gaussian_coef=CFG.gaussian_coef,dropout_rate = CFG.dropout_rate).to(DEVICE)
-    try:
-        model_dict = torch.load(TRAINED_MODEL_PATH,map_location=DEVICE,weights_only=False)
-        model.load_state_dict(model_dict['model_state_dict'])
-    except :
-        model.load_state_dict(torch.load(TRAINED_MODEL_PATH,weights_only=True))
+    model = PEM(layers=CFG.num_layers, gaussian_coef=CFG.gaussian_coef,dropout_rate = CFG.dropout_rate,
+                light_attention=LIGHT_ATTENTION).to(DEVICE)
+    model_dict = torch.load(TRAINED_MODEL_PATH,map_location=DEVICE,weights_only=False)
+    if isinstance(model_dict, dict) and 'model_state_dict' in model_dict:
+        # checkpoint saved by save_checkpoint (records cb_mode / graph_mode)
+        model, _, _, _, _ = load_checkpoint(TRAINED_MODEL_PATH, model, device=DEVICE)
+    else:
+        # plain state_dict (e.g. saved by Megascale-fineTuning/train.py)
+        model.load_state_dict(model_dict)
     model.eval()
 
     # Load the training dataset
@@ -298,6 +314,7 @@ if __name__ == '__main__':
     tensor_root_dir = r'./data/Processed_K50_dG_datasets/training_data'
     mutations_root_dir = r'./data/Processed_K50_dG_datasets/mutation_datasets'
     evaluation_path = './Megascale-fineTuning/evaluation/'
+    os.makedirs(evaluation_path, exist_ok=True)
     CFG.dropout_rate = DROP_OUT
     evaluat_model()
 
