@@ -3,12 +3,33 @@ from torch.utils.data import Dataset, DataLoader
 import torch.nn.functional as F
 import os
 from model.model_cfg import CFG
+import model.cbeta as _cbeta
 import gc
 from sklearn.model_selection import train_test_split
 from tqdm import tqdm
 import numpy as np
 import constants as C
 import pandas as pd
+
+
+def _check_valid_coords(path):
+    """Module-level helper so multiprocessing.Pool can pickle it."""
+    try:
+        crd = torch.load(path + '/crd_backbone.pt', weights_only=False)
+        if not isinstance(crd, torch.Tensor):
+            crd = torch.tensor(crd)
+        crd = crd.float()
+        if torch.isnan(crd).all():
+            return False
+        mask = torch.load(path + '/mask.pt', weights_only=False)
+        mask = torch.tensor(np.where(np.array(list(mask)) == '+', 1, 0))
+        nan_residues = torch.isnan(crd).any(dim=-1).any(dim=-1)
+        valid_residues = mask == 1
+        if (nan_residues & valid_residues).any():
+            return False
+        return True
+    except Exception:
+        return False
 
 
 class SidChainDS(Dataset):
@@ -32,52 +53,92 @@ class SidChainDS(Dataset):
         if(set_type == 'valid'):
             self.folders  =[data_path+val_path for val_path in ['valid-10/','valid-20/','valid-30/','valid-40/','valid-50/']]
             for folder in self.folders:
-                self.data_dir.extend([folder+f for f in os.listdir(folder) if os.path.isdir(os.path.join(folder, f))])
+                self.data_dir.extend([e.path for e in os.scandir(folder) if e.is_dir()])
         else:
-            self.data_dir = [os.path.join(data_path+set_type, f) for f in os.listdir(data_path+set_type) if os.path.isdir(os.path.join(data_path+set_type, f))]   
+            self.data_dir = [e.path for e in os.scandir(data_path+set_type) if e.is_dir()]
         if(debug):
             self.data_dir = self.data_dir[:CFG.debug_size]
         # remove the outliners
         if self.outliners_path:
             self.remove_outliners()
-         # remove the mega-scale proteins 
+         # remove the mega-scale proteins
         self.remove_megascale_proteins()
+        # remove proteins with corrupt coordinates
+        self.filter_corrupt_proteins()
     
     def remove_outliners(self):
         """remove the outliners from the dataset"""
         outliners = pd.read_csv(self.outliners_path)
-        outliners_ids = outliners['protein_id'].to_list()
-        self.data_dir = [f for f in self.data_dir if not any(f_out in f for f_out in outliners_ids)]
+        outliners_ids = set(outliners['protein_id'].to_list())
+        self.data_dir = [f for f in self.data_dir if os.path.basename(f) not in outliners_ids]
     
     def remove_megascale_proteins(self):
         """remove the proteins from the mega-scale dataset"""
         mega_scale = pd.read_csv('./data/megascale_proteins.csv')
-        mega_scale_ids = mega_scale['protein_name'].to_list()
-        self.data_dir = [f for f in self.data_dir if not any(f_ms in f for f_ms in mega_scale_ids)]     
-   
+        mega_scale_ids = set(mega_scale['protein_name'].to_list())
+        # CASP ids are '<PDB>_<model>_<chain>' while Megascale names are bare PDB ids, so also match the prefix
+        self.data_dir = [f for f in self.data_dir
+                         if os.path.basename(f) not in mega_scale_ids
+                         and os.path.basename(f).split('_')[0] not in mega_scale_ids]
+
+    def _has_valid_coords(self, path):
+        return _check_valid_coords(path)
+
+    def filter_corrupt_proteins(self):
+        """Remove proteins with corrupt coordinates. Caches result to avoid rescanning on every run."""
+        import hashlib, pickle
+        from concurrent.futures import ThreadPoolExecutor
+        import os as _os
+        # Cache key: hash of sorted protein paths so cache invalidates if dataset changes
+        key = hashlib.md5("".join(sorted(self.data_dir)).encode()).hexdigest()[:16]
+        cache_path = _os.path.join(self.data_path, f".valid_proteins_{self.set_type}_{key}.pkl")
+
+        if _os.path.exists(cache_path):
+            with open(cache_path, "rb") as f:
+                self.data_dir = pickle.load(f)
+            print(f"Loaded valid protein list from cache ({len(self.data_dir)} proteins)", flush=True)
+            return
+
+        before = len(self.data_dir)
+        n_workers = min(32, ((_os.cpu_count() or 4)))
+        print(f"Scanning {before} proteins for corrupt coordinates using {n_workers} threads...", flush=True)
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            valid_flags = list(tqdm(
+                ex.map(_check_valid_coords, self.data_dir),
+                total=before, desc=f"filter_corrupt [{self.set_type}]"
+            ))
+        self.data_dir = [p for p, ok in zip(self.data_dir, valid_flags) if ok]
+        removed = before - len(self.data_dir)
+        if removed > 0:
+            print(f"Filtered {removed} proteins with corrupt coordinates ({len(self.data_dir)} remaining)")
+
+        with open(cache_path, "wb") as f:
+            pickle.dump(self.data_dir, f)
+        print(f"Saved valid protein list to cache: {cache_path}")
+
     def __getitem__(self, index):
-        
+
         item_path = self.data_dir[index]
-        
+
         decoy_path = self.data_dir[np.random.randint(len(self.data_dir))]
         while decoy_path == item_path:
             decoy_path = self.data_dir[np.random.randint(len(self.data_dir))]
         # load data
-        id = torch.load(item_path + '/id.pt')
-        crd_backbone = torch.tensor(torch.load(item_path + '/crd_backbone.pt'),dtype=torch.get_default_dtype()) #backbone coordinates N,Calpha,C
-        crd_decoy = torch.tensor(torch.load(decoy_path + '/crd_backbone.pt'),dtype=torch.get_default_dtype()) #backbone coordinates N,Calpha,C
+        id = torch.load(item_path + '/id.pt', weights_only=False)
+        crd_backbone = torch.tensor(torch.load(item_path + '/crd_backbone.pt', weights_only=False),dtype=torch.get_default_dtype()) #backbone coordinates N,Calpha,C
+        crd_decoy = torch.tensor(torch.load(decoy_path + '/crd_backbone.pt', weights_only=False),dtype=torch.get_default_dtype()) #backbone coordinates N,Calpha,C
         
-        mask = torch.load(item_path + '/mask.pt')
-        mask_decoy = torch.load(decoy_path + '/mask.pt')
+        mask = torch.load(item_path + '/mask.pt', weights_only=False)
+        mask_decoy = torch.load(decoy_path + '/mask.pt', weights_only=False)
         # change to 1,0 mask
         mask = torch.tensor(np.where(np.array(list(mask))=='+',1,0))
         mask_decoy = torch.tensor(np.where(np.array(list(mask_decoy))=='+',1,0))
         # one hot encoding of the sequence
-        seq_one_hot = torch.load(item_path + '/seq_one_hot.pt')
-        seq = torch.load(item_path + '/seq.pt')
-        seq_decoy = torch.load(decoy_path + '/seq.pt')
+        seq_one_hot = torch.load(item_path + '/seq_one_hot.pt', weights_only=False)
+        seq = torch.load(item_path + '/seq.pt', weights_only=False)
+        seq_decoy = torch.load(decoy_path + '/seq.pt', weights_only=False)
         # proT5_emb = torch.zeros((len(seq),1024)) # for testing
-        ang = torch.tensor(torch.load(item_path + '/ang.pt'))
+        ang = torch.tensor(torch.load(item_path + '/ang.pt', weights_only=False))
         ang_backbone = torch.clone(ang)[:,:3] #angles for the backbone phi, psi, omega
         # Add Cbeta atom to the coordinates
         crd_backbone = self.add_cb(crd_backbone)
@@ -87,21 +148,22 @@ class SidChainDS(Dataset):
         crd_decoy = crd_decoy * C.NANO_TO_ANGSTROM 
         
         # ProT5 embedding for protein mutation
-        seq_mut =  torch.load(item_path + '/seq_mut.pt')
+        seq_mut =  torch.load(item_path + '/seq_mut.pt', weights_only=False)
         # proT5_mut = torch.zeros((len(seq),1024)) # for testing
         # seq_mut = seq # for testing
         if self.LLM_EMB:
-            proT5_mut = torch.load(item_path + '/proT5_emb_mut.pt')
-            proT5_emb = torch.load(item_path + '/proT5_emb.pt')
+            proT5_mut = torch.load(item_path + '/proT5_emb_mut.pt', weights_only=False)
+            proT5_emb = torch.load(item_path + '/proT5_emb.pt', weights_only=False)
             try:
-                proT5_cycle1 = torch.load(item_path + '/proT5_emb_cycle1.pt')
+                proT5_cycle1 = torch.load(item_path + '/proT5_emb_cycle1.pt', weights_only=False)
             except:
-                proT5_cycle1 = torch.load(item_path + '/proT5_emb_cycle.pt')
-            proT5_cycle2 = torch.load(item_path + '/proT5_emb_cycle2.pt')
-            proT5_cycle3 = torch.load(item_path + '/proT5_emb_cycle3.pt')
-            proT5_cycle4 = torch.load(item_path + '/proT5_emb_cycle4.pt')
-            proT5_cycle5 = torch.load(item_path + '/proT5_emb_cycle5.pt')
-            proT5_cycle6 = torch.load(item_path + '/proT5_emb_cycle6.pt')
+                proT5_cycle1 = torch.load(item_path + '/proT5_emb_cycle.pt', weights_only=False)
+            proT5_cycle2 = torch.load(item_path + '/proT5_emb_cycle2.pt', weights_only=False)
+            proT5_cycle3 = torch.load(item_path + '/proT5_emb_cycle3.pt', weights_only=False)
+            proT5_cycle4 = torch.load(item_path + '/proT5_emb_cycle4.pt', weights_only=False)
+            # cycle5/cycle6 are unused in training (not passed to model or loss)
+            proT5_cycle5 = torch.zeros((len(seq),1024))
+            proT5_cycle6 = torch.zeros((len(seq),1024))
         else:
             proT5_emb = torch.zeros((len(seq),1024))
             proT5_mut = torch.zeros((len(seq),1024))
@@ -174,30 +236,14 @@ class SidChainDS(Dataset):
   
     def add_cb(self,crd_coords):
         """
-        Add the Cbeta atom to the coordinates
+        Add the Cbeta atom to the coordinates (mode from CFG.cb_mode, see model/cbeta.py)
         Args:
-            crd_coords (tensor): tensor of shape [n_residues,3,3]
+            crd_coords (tensor): tensor of shape [n_residues,3,3], in Angstrom
 
         Returns:
             crd_coords: tensor shape [n_residues,4,3]
         """
-        # Get the coordinates of the backbone atoms
-        N, CA, C = crd_coords[:, 0], crd_coords[:, 1], crd_coords[:, 2]
-        # CB = CA + c1*(N-CA) + c2*(C-CA) + c3* (N-CA)x(C-CA)
-        CAmN = N - CA
-        # CAmN = CAmN / torch.sqrt(CAmN ** 2).sum(dim=2, keepdim=True)
-        CAmC = C - CA
-        # CAmC = CAmC / torch.sqrt(CAmC ** 2).sum(dim=2, keepdim=True)
-        ANxAC = torch.cross(CAmN, CAmC, dim=1)
-
-        A = torch.cat((CAmN.reshape(-1, 1), CAmC.reshape(-1, 1), ANxAC.reshape(-1, 1)), dim=1)
-        c = torch.tensor([0.5507, 0.5354, -0.5691]) / 100  # torch.tensor([1.1930, 1.2106, -2.7906]) #
-        b = (A @ c).reshape(-1,3)
-        CB = CA - b
-      
-        # Add Cbeta coordinates to existing coordinates array
-        crd_coords = torch.cat((crd_coords, CB.unsqueeze(1)), dim=1)
-        return crd_coords
+        return _cbeta.add_cb(crd_coords)
     
 class PEFDataset(Dataset):
     '''
@@ -381,24 +427,9 @@ class PEFDataset(Dataset):
 
     @staticmethod
     def get_c_beta(N, CA, C):
-        # CB = CA + c1*(N-CA) + c2*(C-CA) + c3* (N-CA)x(C-CA)
+        """Virtual C-beta for glycines (mode from CFG.cb_mode, see model/cbeta.py)."""
         dt = torch.get_default_dtype()
-        N = N.to(dt)
-        CA = CA.to(dt)
-        C = C.to(dt)
-
-        CAmN = N - CA
-        # CAmN = CAmN / torch.sqrt(CAmN ** 2).sum(dim=2, keepdim=True)
-        CAmC = C - CA
-        # CAmC = CAmC / torch.sqrt(CAmC ** 2).sum(dim=2, keepdim=True)
-        ANxAC = torch.cross(CAmN, CAmC, dim=1)
-
-        A = torch.cat((CAmN.reshape(-1, 1), CAmC.reshape(-1, 1), ANxAC.reshape(-1, 1)), dim=1)
-        c = torch.tensor([0.5507, 0.5354, -0.5691]) / 100  # torch.tensor([1.1930, 1.2106, -2.7906]) #
-        b = (A @ c).reshape(-1, 3)
-        CB = CA - b
-
-        return CB
+        return _cbeta.c_beta(N.to(dt), CA.to(dt), C.to(dt))
 
 
 def fetch_dataloader(data_dir, params):
@@ -412,39 +443,31 @@ def fetch_dataloader(data_dir, params):
         data: (dict) contains the DataLoader object for each type in types
     """
     # Sidechainnet dataset
+    loader_kwargs = dict(
+        num_workers=params.num_workers,
+        pin_memory=params.cuda,
+        persistent_workers=params.persistent_workers,
+        prefetch_factor=params.prefetch_factor,
+    )
     if params.dataset == 'scn':
-        train_loader= DataLoader(SidChainDS(data_path=data_dir,set_type='train', debug=params.debug, LLM_EMB = params.LLM_EMB,outliners_path = params.outliners_path), batch_size=params.batch_size, shuffle=True,
-                                            num_workers=params.num_workers,
-                                            pin_memory=params.cuda)
-        valid_loader= DataLoader(SidChainDS(data_path=data_dir,set_type='valid', debug=params.debug, LLM_EMB = params.LLM_EMB), batch_size=params.batch_size, shuffle=True,
-                                            num_workers=params.num_workers,
-                                            pin_memory=params.cuda)
-
-        test_loader= DataLoader(SidChainDS(data_path=data_dir,set_type='test', debug=params.debug, LLM_EMB = params.LLM_EMB), batch_size=params.batch_size, shuffle=True,
-                                            num_workers=params.num_workers,
-                                            pin_memory=params.cuda)
+        train_loader = DataLoader(SidChainDS(data_path=data_dir, set_type='train', debug=params.debug, LLM_EMB=params.LLM_EMB, outliners_path=params.outliners_path),
+                                  batch_size=params.batch_size, shuffle=True, **loader_kwargs)
+        valid_loader = DataLoader(SidChainDS(data_path=data_dir, set_type='valid', debug=params.debug, LLM_EMB=params.LLM_EMB),
+                                  batch_size=params.batch_size, shuffle=True, **loader_kwargs)
+        test_loader  = DataLoader(SidChainDS(data_path=data_dir, set_type='test',  debug=params.debug, LLM_EMB=params.LLM_EMB),
+                                  batch_size=params.batch_size, shuffle=True, **loader_kwargs)
     else:
-        # Get the filenames from the train folder
         file_names = os.listdir(data_dir)
         if params.debug:
             file_names = file_names[:CFG.debug_size]
-        # Split the data into train, validation and test set
-        X_train, X_rem, y_train, y_rem = train_test_split(file_names,file_names, train_size=CFG.split_train_size,
-                                                        random_state=CFG.seed)
-        # Now since we want the valid and test size to be equal (10% each of overall data). 
-        # we have to define valid_size=0.5 (that is 50% of remaining data)
-        X_valid, X_test, y_valid, y_test = train_test_split(X_rem,y_rem, test_size=0.5)
-        # Now we have the data split in training, validation and test set
-        train_loader= DataLoader(PEFDataset(X_train,datapath=data_dir,constraint = params.constraint), batch_size=params.batch_size, shuffle=True,
-                                            num_workers=params.num_workers,
-                                            pin_memory=params.cuda)
-        valid_loader= DataLoader(PEFDataset(X_valid,datapath=data_dir,constraint = params.constraint), batch_size=params.batch_size, shuffle=True,
-                                            num_workers=params.num_workers,
-                                            pin_memory=params.cuda)
-
-        test_loader= DataLoader(PEFDataset(X_test,datapath=data_dir,constraint = params.constraint), batch_size=params.batch_size, shuffle=True,
-                                            num_workers=params.num_workers,
-                                            pin_memory=params.cuda)
+        X_train, X_rem, y_train, y_rem = train_test_split(file_names, file_names, train_size=CFG.split_train_size, random_state=CFG.seed)
+        X_valid, X_test, y_valid, y_test = train_test_split(X_rem, y_rem, test_size=0.5)
+        train_loader = DataLoader(PEFDataset(X_train, datapath=data_dir, constraint=params.constraint),
+                                  batch_size=params.batch_size, shuffle=True, **loader_kwargs)
+        valid_loader = DataLoader(PEFDataset(X_valid, datapath=data_dir, constraint=params.constraint),
+                                  batch_size=params.batch_size, shuffle=True, **loader_kwargs)
+        test_loader  = DataLoader(PEFDataset(X_test,  datapath=data_dir, constraint=params.constraint),
+                                  batch_size=params.batch_size, shuffle=True, **loader_kwargs)
     return train_loader, valid_loader, test_loader
 
 def fetch_inference_loader(data_dir, params):
@@ -462,13 +485,16 @@ def fetch_inference_loader(data_dir, params):
 
 
 class params:
-    def __init__(self,batch_size,num_workers,cuda,constraint, dataset,debug=False,LLM_EMB=True,outliners_path=None):
+    def __init__(self,batch_size,num_workers,cuda,constraint, dataset,debug=False,LLM_EMB=True,outliners_path=None,
+                 persistent_workers=False, prefetch_factor=2):
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.cuda = cuda
         self.debug = debug
         self.constraint = constraint
         self.dataset = dataset
-        self.LLM_EMB =LLM_EMB
+        self.LLM_EMB = LLM_EMB
         self.outliners_path = outliners_path
-        
+        self.persistent_workers = persistent_workers and num_workers > 0
+        self.prefetch_factor = prefetch_factor if num_workers > 0 else None
+
