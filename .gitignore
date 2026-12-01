@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.ipynb_checkpoints/
+.pytest_cache/
+
+# Environments and secrets
+.env
+.env.*
+.venv/
+venv/
+env/
+.python-version
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Experiment tracking and run outputs
+wandb/
+logs/
+res/
+results/
+checkpoints/
+*.log
+Megascale-fineTuning/models/
+Megascale-fineTuning/evaluation/
+
+# Large datasets (download separately; see README)
+data/casp12_data_100/
+data/casp12_data_30/*
+!data/casp12_data_30/valid-10/
+data/casp12_data_30/valid-10/*
+!data/casp12_data_30/valid-10/10#1HF2_1_A/
+!data/casp12_data_30/valid-10/10#1JB0_12_X/
+data/Processed_K50_dG_datasets/
+data/ThermoMPNN/
+data/inference_data/
+data/megascale_proteins.csv
+**/.valid_proteins_*.pkl
+
+# Keep the bundled checkpoint and examples tracked
+!data/Trained_models/25_final_model.pt
